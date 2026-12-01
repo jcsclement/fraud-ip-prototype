@@ -1,0 +1,78 @@
+openapi: 3.0.3
+info:
+  title: Detector debug API
+  version: "1.0"
+  description: |
+    Debug and health endpoints of one detector instance. The detector's real work is
+    consuming `ip-events` and producing hits to `ip-verdicts`; these endpoints let you ask
+    this instance directly. `mode` is the LOOKUP_MODE: `local` (Option A, in-memory set fed
+    by CDC), `valkey` (Option B) or `rpc` (Option B0, calls fraudsvc per event).
+servers:
+  - url: http://localhost:8081
+    description: Local docker compose stack (detector)
+paths:
+  /check:
+    get:
+      summary: Ask this detector for a verdict
+      operationId: detectorCheck
+      parameters:
+        - name: ip
+          in: query
+          required: true
+          schema: { type: string, example: 203.0.113.7 }
+      responses:
+        "200":
+          description: Verdict from this instance's lookup path
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ip: { type: string }
+                  verdict: { type: string, enum: [clean, fraud, unknown], description: unknown means the lookup failed (fails open) }
+                  mode: { type: string, enum: [local, valkey, rpc] }
+        "400":
+          description: Not an IP address (plain text)
+          content:
+            text/plain:
+              schema: { type: string }
+  /stats:
+    get:
+      summary: Set sizes and events processed
+      operationId: detectorStats
+      responses:
+        "200":
+          description: Stats
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  mode: { type: string, enum: [local, valkey, rpc] }
+                  ready: { type: boolean }
+                  processed: { type: integer, format: int64 }
+                  ipv4: { type: integer, description: exact IPv4 entries }
+                  ipv6: { type: integer, description: exact IPv6 entries }
+                  cidr: { type: integer, description: CIDR entries }
+                  roaring_bytes: { type: integer, description: Roaring bitmap size in bytes }
+  /healthz:
+    get:
+      summary: Liveness
+      operationId: detectorHealthz
+      responses:
+        "200": { description: Alive (empty body) }
+  /readyz:
+    get:
+      summary: Readiness (set bootstrapped from the compacted topic)
+      operationId: detectorReadyz
+      responses:
+        "200":
+          description: Ready
+          content:
+            text/plain:
+              schema: { type: string, example: ready }
+        "503":
+          description: Still bootstrapping
+          content:
+            text/plain:
+              schema: { type: string, example: bootstrapping }

@@ -1,0 +1,251 @@
+# Fraud IP detection prototype.
+#   cp .env.example .env   (or ./scripts/init-env.sh to generate random passwords)
+#   docker compose up -d --wait                         Option A: Postgres -> Debezium -> compacted topic -> in-memory detector
+#   docker compose --profile option-b up -d --wait      also Option B (Valkey + Bloom) and B0 (synchronous RPC via Toxiproxy)
+#   docker compose --profile load run --rm k6           add/remove load test on the fraud-IP API
+#
+# Every published port is bound to 127.0.0.1, so nothing is reachable from your network.
+# Ports: Grafana 3000, Redpanda Console 8088, fraud-IP API 8080, detector 8081,
+#        Kafka Connect 8083, Toxiproxy API 8474, Postgres 5432, Kafka 19092, Prometheus 9090.
+
+x-app: &app
+  build: .
+  image: fraud-ip-prototype:latest
+  restart: unless-stopped
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: ["ALL"]
+  environment: &app-env
+    BROKERS: redpanda:9092
+    OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-lgtm:4317
+
+services:
+  # ---------------- source of truth ----------------
+  postgres:
+    build: ./db
+    image: fraud-ip-postgres:17.12
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_wal_senders=4", "-c", "max_replication_slots=4",
+              "-c", "max_slot_wal_keep_size=1GB", "-c", "password_encryption=scram-sha-256"]
+    environment:
+      POSTGRES_DB: fraud
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      FRAUDSVC_DB_PASSWORD: ${FRAUDSVC_DB_PASSWORD:?set in .env}
+      DEBEZIUM_PASSWORD: ${DEBEZIUM_PASSWORD:?set in .env}
+    ports: ["127.0.0.1:5432:5432"]
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./db/roles.sh:/docker-entrypoint-initdb.d/02-roles.sh:ro
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d fraud"]
+      interval: 2s
+      retries: 30
+
+  # ---------------- streaming ----------------
+  redpanda:
+    image: redpandadata/redpanda:v26.3.1
+    command:
+      - redpanda start
+      - --mode dev-container
+      - --smp 1
+      - --memory 1G
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+    ports: ["127.0.0.1:19092:19092"]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 3s
+      retries: 40
+
+  redpanda-init:
+    image: redpandadata/redpanda:v26.3.1
+    entrypoint: ["/bin/sh", "/connect/create-topics.sh"]
+    volumes: ["./connect:/connect:ro"]
+    depends_on: { redpanda: { condition: service_healthy } }
+    restart: "no"
+
+  console:
+    image: redpandadata/console:v2.8.20
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+      CONNECT_ENABLED: "true"
+      CONNECT_CLUSTERS_NAME: connect
+      CONNECT_CLUSTERS_URL: http://connect:8083
+    ports: ["127.0.0.1:8088:8080"]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: { redpanda: { condition: service_healthy } }
+
+  # ---------------- CDC: Debezium on Kafka Connect ----------------
+  connect:
+    build: ./connect
+    image: fraud-ip-connect:3.7.1
+    environment:
+      DEBEZIUM_PASSWORD: ${DEBEZIUM_PASSWORD:?set in .env}   # read by ${env:DEBEZIUM_PASSWORD} in the connector config
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx768m"
+    ports: ["127.0.0.1:8083:8083"]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      redpanda-init: { condition: service_completed_successfully }
+      postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8083/connectors"]
+      interval: 3s
+      retries: 60
+
+  connect-init:
+    image: fraud-ip-connect:3.7.1
+    entrypoint: ["/bin/sh", "/connect/register.sh"]
+    volumes: ["./connect:/connect:ro"]
+    depends_on:
+      connect: { condition: service_healthy }
+      seed: { condition: service_completed_successfully }
+    restart: "no"
+
+  cdc-ready:
+    image: redpandadata/redpanda:v26.3.1
+    entrypoint: ["/bin/sh", "/connect/wait-for-snapshot.sh"]
+    environment:
+      # FRAUD_V4 exact IPv4 + FRAUD_V4/10+1 IPv6 + 3 CIDRs
+      EXPECTED_ROWS: ${EXPECTED_ROWS:-110004}
+    volumes: ["./connect:/connect:ro"]
+    depends_on: { connect-init: { condition: service_completed_successfully } }
+    restart: "no"
+
+  # ---------------- write path ----------------
+  fraudsvc:
+    <<: *app
+    command: ["fraudsvc"]
+    environment:
+      <<: *app-env
+      OTEL_SERVICE_NAME: fraudsvc
+      DATABASE_URL: postgres://fraudsvc:${FRAUDSVC_DB_PASSWORD}@postgres:5432/fraud
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on: { postgres: { condition: service_healthy } }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/healthz"]
+      interval: 2s
+      retries: 30
+
+  seed:
+    <<: *app
+    command: ["generator", "seed"]
+    restart: "no"
+    environment:
+      <<: *app-env
+      FRAUD_SVC_URL: http://fraudsvc:8080
+      FRAUD_V4: ${FRAUD_V4:-100000}
+    depends_on: { fraudsvc: { condition: service_healthy } }
+
+  # ---------------- read path: Option A (recommended) ----------------
+  detector:
+    <<: *app
+    command: ["detector"]
+    environment:
+      <<: *app-env
+      OTEL_SERVICE_NAME: detector
+      LOOKUP_MODE: local
+      WORKERS: "4"
+    ports: ["127.0.0.1:8081:8081"]
+    depends_on:
+      cdc-ready: { condition: service_completed_successfully }
+      otel-lgtm: { condition: service_started }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8081/readyz"]
+      interval: 2s
+      retries: 90
+
+  generator:
+    <<: *app
+    command: ["generator", "run"]
+    environment:
+      <<: *app-env
+      OTEL_SERVICE_NAME: generator
+      RATE: ${RATE:-500}
+      HIT_RATIO: ${HIT_RATIO:-0.01}
+      HOT_IP_RATIO: ${HOT_IP_RATIO:-0}
+      FRAUD_V4: ${FRAUD_V4:-100000}
+    depends_on: { detector: { condition: service_healthy } }
+
+  # ---------------- read path: Option B (Bloom + remote Valkey) and B0 (sync RPC) ----------------
+  valkey:
+    image: valkey/valkey:9.2.1-alpine
+    profiles: ["option-b"]
+    command: ["valkey-server", "--requirepass", "${VALKEY_PASSWORD:?set in .env}", "--save", "", "--appendonly", "no"]
+    environment:
+      REDISCLI_AUTH: ${VALKEY_PASSWORD}
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 2s
+      retries: 30
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.13.0
+    profiles: ["option-b"]
+    command: ["-host=0.0.0.0", "-config=/config/toxiproxy.json"]
+    volumes: ["./toxiproxy:/config:ro"]
+    ports: ["127.0.0.1:8474:8474"]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: { fraudsvc: { condition: service_healthy } }
+
+  detector-valkey:
+    <<: *app
+    profiles: ["option-b"]
+    command: ["detector"]
+    environment:
+      <<: *app-env
+      OTEL_SERVICE_NAME: detector
+      LOOKUP_MODE: valkey
+      VALKEY_ADDR: valkey:6379
+      VALKEY_PASSWORD: ${VALKEY_PASSWORD}
+      BLOOM: ${BLOOM:-true}
+      WORKERS: "64"
+    depends_on:
+      cdc-ready: { condition: service_completed_successfully }
+      valkey: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8081/readyz"]
+      interval: 2s
+      retries: 90
+
+  detector-rpc:
+    <<: *app
+    profiles: ["option-b"]
+    command: ["detector"]
+    environment:
+      <<: *app-env
+      OTEL_SERVICE_NAME: detector
+      LOOKUP_MODE: rpc
+      FRAUD_SVC_URL: http://toxiproxy:8666
+      WORKERS: "64"
+    depends_on:
+      toxiproxy: { condition: service_started }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8081/readyz"]
+      interval: 2s
+      retries: 30
+
+  # ---------------- load test for the add/remove API ----------------
+  k6:
+    image: grafana/k6:2.4.0
+    profiles: ["load"]
+    command: ["run", "/k6/api-churn.js"]
+    environment:
+      API: http://fraudsvc:8080
+      K6_DURATION: ${K6_DURATION:-60s}
+      K6_RATE: ${K6_RATE:-50}
+    volumes: ["./k6:/k6:ro"]
+    depends_on: { fraudsvc: { condition: service_healthy } }
+
+  # ---------------- observability ----------------
+  otel-lgtm:
+    image: grafana/otel-lgtm:0.41.2
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set in .env}
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer      # dashboards viewable without login, read-only
+    ports: ["127.0.0.1:3000:3000", "127.0.0.1:4317:4317", "127.0.0.1:4318:4318", "127.0.0.1:9090:9090"]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./grafana/provisioning/fraud.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/fraud.yaml:ro
+      - ./grafana/dashboards:/otel-lgtm/fraud-dashboards:ro

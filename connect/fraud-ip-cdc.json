@@ -1,0 +1,31 @@
+{
+  "name": "fraud-ip-cdc",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "database.hostname": "postgres",
+    "database.port": "5432",
+    "database.user": "debezium",
+    "database.password": "${env:DEBEZIUM_PASSWORD}",
+    "database.dbname": "fraud",
+    "topic.prefix": "pg",
+    "plugin.name": "pgoutput",
+    "publication.name": "fraud_pub",
+    "publication.autocreate.mode": "disabled",
+    "slot.name": "fraud_slot",
+    "table.include.list": "public.fraud_ip",
+    "snapshot.mode": "initial",
+    "tombstones.on.delete": "true",
+    "heartbeat.interval.ms": "10000",
+    "heartbeat.action.query": "UPDATE debezium_heartbeat SET ts = now() WHERE id = 1",
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "key.converter.schemas.enable": "false",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "false",
+    "transforms": "unwrap",
+    "transforms.unwrap.type": "io.debezium.transforms.ExtractNewRecordState",
+    "transforms.unwrap.delete.tombstone.handling.mode": "tombstone",
+    "transforms.unwrap.add.fields": "source.ts_ms",
+    "producer.override.linger.ms": "5",
+    "poll.interval.ms": "100"
+  }
+}

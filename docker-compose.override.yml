@@ -1,0 +1,5 @@
+# Local override: host port 8088 is taken by Docker Desktop's welcome-to-docker container,
+# so Redpanda Console is published on 8090 instead.
+services:
+  console:
+    ports: !override ["127.0.0.1:8090:8080"]

@@ -1,0 +1,10 @@
+k6
+chaos
+grafana
+connect
+db
+scripts
+specs
+toxiproxy
+*.md
+.env

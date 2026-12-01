@@ -1,0 +1,194 @@
+openapi: 3.0.3
+info:
+  title: Fraud IP service (fraudsvc)
+  version: "1.0"
+  description: |
+    Write path and source of truth for the fraud IP list. Writes go only to Postgres;
+    Debezium turns each commit into a change event on `pg.public.fraud_ip`, which the
+    detectors consume. There is no dual write to Kafka.
+
+    IPv4 entries narrower than /8 and IPv6 entries narrower than /32 are rejected so a
+    fat-fingered `0.0.0.0/0` cannot block the whole internet. Addresses are normalized
+    to their canonical masked prefix (`1.2.3.4` is stored as `1.2.3.4/32`).
+servers:
+  - url: http://localhost:8080
+    description: Local docker compose stack
+tags:
+  - name: fraud-ips
+    description: Add, read and remove fraud IPs and CIDRs
+  - name: lookup
+    description: Synchronous lookup (Option B0, the per-event RPC anti-pattern)
+  - name: ops
+    description: Health and stats
+paths:
+  /fraud-ips:
+    post:
+      tags: [fraud-ips]
+      summary: Add or update one fraud IP or CIDR
+      description: Upsert. Re-adding an identical entry writes no WAL, so no CDC event is produced.
+      operationId: addFraudIP
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Entry' }
+            examples:
+              ipv4: { value: { ip: 203.0.113.7, reason: credential stuffing, source: manual, ttl_seconds: 3600 } }
+              cidr: { value: { ip: 198.51.100.0/24, reason: bad ASN, source: feed } }
+              ipv6: { value: { ip: "2001:db8::1", reason: test } }
+      responses:
+        "201":
+          description: Added
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { status: { type: string, example: added } }
+        "400": { $ref: '#/components/responses/BadRequest' }
+  /fraud-ips/bulk:
+    post:
+      tags: [fraud-ips]
+      summary: Add or update many entries in one statement
+      description: Duplicates within the batch are collapsed. Any invalid entry rejects the whole batch.
+      operationId: bulkAddFraudIPs
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items: { $ref: '#/components/schemas/Entry' }
+            example:
+              - { ip: 203.0.113.8, reason: botnet, source: feed }
+              - { ip: 203.0.113.9, reason: botnet, source: feed, ttl_seconds: 600 }
+      responses:
+        "201":
+          description: Added
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { added: { type: integer, example: 2 } }
+        "400": { $ref: '#/components/responses/BadRequest' }
+  /fraud-ips/{ip}:
+    parameters:
+      - name: ip
+        in: path
+        required: true
+        description: |
+          An IP or CIDR. A CIDR's slash is part of the path (`/fraud-ips/10.0.0.0/8`). In this
+          UI, type the CIDR with its slash URL-encoded as `%2F` if the request is rejected.
+        schema: { type: string, example: 203.0.113.7 }
+    get:
+      tags: [fraud-ips]
+      summary: Get one entry
+      operationId: getFraudIP
+      responses:
+        "200":
+          description: The stored row
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StoredEntry' }
+        "400": { $ref: '#/components/responses/BadRequest' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "500": { $ref: '#/components/responses/ServerError' }
+    delete:
+      tags: [fraud-ips]
+      summary: Remove one entry
+      description: The delete flows through CDC as a tombstone, and detectors stop flagging the IP.
+      operationId: removeFraudIP
+      responses:
+        "200":
+          description: Removed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { status: { type: string, example: removed } }
+        "400": { $ref: '#/components/responses/BadRequest' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "500": { $ref: '#/components/responses/ServerError' }
+  /check:
+    get:
+      tags: [lookup]
+      summary: Is this IP listed? (one DB round trip)
+      description: Matches exact IPs and containing CIDRs (`ip_or_cidr >>= ip`).
+      operationId: checkIP
+      parameters:
+        - name: ip
+          in: query
+          required: true
+          schema: { type: string, example: 203.0.113.7 }
+      responses:
+        "200":
+          description: Verdict
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { fraud: { type: boolean } }
+        "400": { $ref: '#/components/responses/BadRequest' }
+        "503":
+          description: Database unavailable
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /stats:
+    get:
+      tags: [ops]
+      summary: Number of rows in the fraud list
+      operationId: stats
+      responses:
+        "200":
+          description: Row count
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { entries: { type: integer, format: int64, example: 110004 } }
+        "500": { $ref: '#/components/responses/ServerError' }
+  /healthz:
+    get:
+      tags: [ops]
+      summary: Liveness
+      operationId: healthz
+      responses:
+        "200": { description: Alive (empty body) }
+components:
+  schemas:
+    Entry:
+      type: object
+      required: [ip]
+      properties:
+        ip: { type: string, description: IPv4/IPv6 address or CIDR, example: 203.0.113.7 }
+        reason: { type: string, example: credential stuffing }
+        source: { type: string, example: manual }
+        ttl_seconds: { type: integer, minimum: 0, description: 0 or absent means no expiry; expired rows are reaped every 10 s }
+    StoredEntry:
+      type: object
+      properties:
+        ip: { type: string, example: 203.0.113.7/32 }
+        reason: { type: string }
+        source: { type: string }
+        version: { type: integer, format: int64 }
+        updated_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time, nullable: true }
+    Error:
+      type: object
+      properties: { error: { type: string } }
+  responses:
+    BadRequest:
+      description: Not an IP or CIDR, prefix too broad, or malformed JSON
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: Not listed
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ServerError:
+      description: Database error
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
